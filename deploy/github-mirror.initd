@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh disable=SC2034
+# OpenRC consumes the service settings below.
+
+description="GitHub download mirror"
+command=/usr/local/bin/github-mirror
+command_user="github-mirror:github-mirror"
+supervisor=supervise-daemon
+respawn_delay=2
+respawn_max=10
+output_log=/var/log/github-mirror.log
+error_log=/var/log/github-mirror.log
+export LISTEN="${LISTEN:-127.0.0.1:8080}"
+
+depend() {
+	need net
+}
+
+start_pre() {
+	checkpath --file --owner "$command_user" --mode 0640 /var/log/github-mirror.log
+}

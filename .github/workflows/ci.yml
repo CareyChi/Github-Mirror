@@ -1,0 +1,587 @@
+name: CI
+
+# PR 检查并构建；推送 main 时按最近发布的提交检测改动并发布开发版。
+# 正式版仅从 main 手动触发，使用独立并发组。
+on:
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || (github.event_name == 'workflow_dispatch' && format('ci-stable-{0}', github.ref)) || format('ci-dev-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_REPO: ${{ github.repository }}
+  GO_VERSION: "1.24.13"
+  GOTOOLCHAIN: go1.24.13
+
+jobs:
+  prepare:
+    name: 检测改动与版本
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.detect.outputs.mode }}
+      release: ${{ steps.changed.outputs.release }}
+      build: ${{ steps.changed.outputs.build }}
+      release_version: ${{ steps.version.outputs.release_version }}
+      tag: ${{ steps.version.outputs.tag }}
+      verified: ${{ steps.verified.outputs.verified }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 改动基线与祖先检查需要完整历史
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 检测触发方式
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) mode=pull_request ;;
+            push) mode=dev ;;
+            workflow_dispatch) mode=stable ;;
+            *) echo "::error::不支持的触发方式：$EVENT_NAME" >&2; exit 1 ;;
+          esac
+          if [[ "$mode" == stable && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::正式版只能从 main 手动触发" >&2
+            exit 1
+          fi
+          : > "$RUNNER_TEMP/verified"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: 判定发布与构建
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ steps.detect.outputs.mode }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" != pull_request ]]; then
+            # 发布列表写入临时文件，不经环境变量传递。
+            gh api --paginate --jq '.[] | {tag_name, prerelease, draft, published_at} | tojson | @base64' "repos/$GH_REPO/releases" > "$RUNNER_TEMP/releases.b64"
+          fi
+          node - <<'JS'
+          const fs = require('node:fs');
+          const { execFileSync, spawnSync } = require('node:child_process');
+          const { MODE: mode, GITHUB_SHA: head, RUNNER_TEMP: temp, GITHUB_OUTPUT: output } = process.env;
+          const fail = (msg) => {
+            console.error('::error::' + msg);
+            process.exit(1);
+          };
+          // git merge-base --is-ancestor：0 为是祖先，1 为不是，其余退出码报错。
+          const isAncestor = (ancestor, descendant) => {
+            const result = spawnSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { encoding: 'utf8' });
+            if (result.status === 0) return true;
+            if (result.status === 1) return false;
+            fail('git merge-base 失败（退出码 ' + result.status + '）：' + (result.stderr || '').trim());
+          };
+          let release = mode === 'stable';
+          if (mode === 'dev') {
+            const releases = fs.readFileSync(temp + '/releases.b64', 'utf8').split('\n').filter(Boolean)
+              .map((line) => JSON.parse(Buffer.from(line, 'base64').toString('utf8')));
+            const last = releases
+              .filter((r) => !r.draft && r.published_at && /^v\d+\.\d+\.\d+(\+[0-9a-f]+)?$/.test(r.tag_name))
+              .sort((a, b) => b.published_at.localeCompare(a.published_at))[0];
+            if (last === undefined) {
+              release = true;
+              console.log('::notice::从未发布，视为有改动');
+            } else {
+              // 以标签解析提交；网页手工发布时 target_commitish 可能是分支名。
+              const base = execFileSync('git', ['rev-parse', '--verify', last.tag_name + '^{commit}'], { encoding: 'utf8' }).trim();
+              if (isAncestor(base, head)) {
+                // 重命名按删除加新增计入，路径以 NUL 分隔，保留文件名原样。
+                const names = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', base, head], { encoding: 'utf8' })
+                  .split('\0').filter((p) => p && !p.startsWith('docs/') && !p.endsWith('.md'));
+                release = names.some((p) => p.endsWith('.go') || p.startsWith('deploy/')
+                  || ['go.mod', 'go.sum', 'VERSION'].includes(p));
+                console.log('改动基线 ' + base + '（' + last.tag_name + '），触发发布：' + release);
+              } else if (isAncestor(head, base)) {
+                console.log('::notice::当前提交 ' + head + ' 是改动基线 ' + last.tag_name + ' 的祖先，跳过发版');
+              } else {
+                fail('改动基线 ' + last.tag_name + '（' + base + '）与当前提交 ' + head + ' 互不为祖先，无法计算改动');
+              }
+            }
+            if (!release) console.log('::notice::本次推送没有需要发版的改动');
+          }
+          fs.appendFileSync(output, 'release=' + release + '\nbuild=' + (mode === 'pull_request' || release) + '\n');
+          JS
+
+      - name: 校验版本并计算发布标签
+        id: version
+        if: ${{ !cancelled() && steps.changed.outcome == 'success' }}
+        env:
+          MODE: ${{ steps.detect.outputs.mode }}
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const fs = require('node:fs');
+          const { MODE: mode, GITHUB_SHA: head, RUNNER_TEMP: temp, GITHUB_OUTPUT: output } = process.env;
+          const fail = (msg) => {
+            console.error('::error::' + msg);
+            process.exit(1);
+          };
+          const raw = fs.readFileSync('VERSION', 'utf8');
+          if (!/^\d+\.\d+\.\d+\n?$/.test(raw)) fail('VERSION 必须为单行 X.Y.Z');
+          const version = raw.trimEnd();
+          const releases = mode === 'pull_request' ? [] : fs.readFileSync(temp + '/releases.b64', 'utf8')
+            .split('\n').filter(Boolean).map((line) => JSON.parse(Buffer.from(line, 'base64').toString('utf8')));
+          const cmp = (a, b) => {
+            const x = a.split('.').map(BigInt);
+            const y = b.split('.').map(BigInt);
+            const diff = x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+            return diff === 0n ? 0 : diff > 0n ? 1 : -1;
+          };
+          const nextPatch = (v) => {
+            const [major, minor, patch] = v.split('.').map(BigInt);
+            return [major, minor, patch + 1n].join('.');
+          };
+          // 草稿和预发布不参与正式版本比较。
+          const highest = releases.filter((r) => !r.draft && !r.prerelease && r.published_at && /^v\d+\.\d+\.\d+$/.test(r.tag_name))
+            .map((r) => r.tag_name.slice(1)).sort((a, b) => cmp(b, a))[0];
+          let releaseVersion = version;
+          if (mode === 'stable') {
+            if (highest && cmp(version, highest) <= 0) fail('VERSION ' + version + ' 必须高于已发布的正式版 ' + highest);
+          } else {
+            const next = nextPatch(highest ?? version);
+            const base = highest && cmp(version, next) > 0 ? version : next;
+            releaseVersion = base + '+' + head.slice(0, 8);
+          }
+          fs.appendFileSync(output, 'release_version=' + releaseVersion + '\ntag=v' + releaseVersion + '\n');
+          console.log('::notice::计算得到版本 v' + releaseVersion);
+          JS
+          echo "VERSION 与发布标签校验" >> "$RUNNER_TEMP/verified"
+
+      - name: 汇总已执行的验证
+        id: verified
+        if: ${{ !cancelled() && steps.detect.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          verified=$(paste -sd';' "$RUNNER_TEMP/verified")
+          echo "verified=$verified" >> "$GITHUB_OUTPUT"
+
+  check:
+    name: 检查
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ needs.prepare.outputs.mode }}
+      release: ${{ needs.prepare.outputs.release }}
+      build: ${{ needs.prepare.outputs.build }}
+      release_version: ${{ needs.prepare.outputs.release_version }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      verified: ${{ steps.verified.outputs.verified }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 初始化验证记录
+        id: init_verified
+        env:
+          PREPARE_VERIFIED: ${{ needs.prepare.outputs.verified }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$PREPARE_VERIFIED" > "$RUNNER_TEMP/verified"
+
+      - name: 检查 Go 源码格式
+        if: ${{ !cancelled() && steps.init_verified.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          [[ $(go env GOVERSION) == "go$GO_VERSION" ]]
+          unformatted=$("$(go env GOROOT)/bin/gofmt" -l .)
+          if [[ -n "$unformatted" ]]; then
+            echo "::error::以下 Go 文件需要格式化" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+          echo "Go 格式检查" >> "$RUNNER_TEMP/verified"
+
+      - name: Go 静态检查
+        if: ${{ !cancelled() && steps.init_verified.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          go vet ./...
+          echo "Go 静态检查（go vet）" >> "$RUNNER_TEMP/verified"
+
+      - name: Go 测试及竞态检测
+        if: ${{ !cancelled() && steps.init_verified.outcome == 'success' }}
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          go test -race ./...
+          echo "Go 测试及竞态检测" >> "$RUNNER_TEMP/verified"
+
+      - name: 检查 Shell 脚本
+        if: ${{ !cancelled() && steps.init_verified.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          shellcheck script/*.sh deploy/github-mirror.initd
+          echo "ShellCheck（script/*.sh、deploy/github-mirror.initd）" >> "$RUNNER_TEMP/verified"
+
+      - name: 汇总已执行的验证
+        id: verified
+        if: ${{ !cancelled() && steps.init_verified.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          verified=$(paste -sd';' "$RUNNER_TEMP/verified")
+          echo "verified=$verified" >> "$GITHUB_OUTPUT"
+          { echo '### 已执行的验证'; sed 's/^/- /' "$RUNNER_TEMP/verified"; } >> "$GITHUB_STEP_SUMMARY"
+
+  draft:
+    name: 创建草稿
+    needs: check
+    if: ${{ always() && needs.check.result == 'success' && needs.check.outputs.release == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ needs.check.outputs.tag }}
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - name: 确认标签与同名 Release 不存在
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          encoded="${TAG//+/%2B}"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$encoded" --jq '.[].ref')
+          if grep -qxF "refs/tags/$TAG" <<< "$refs"; then
+            echo "::error::标签已存在：$TAG" >&2
+            exit 1
+          fi
+          rows=$(gh api --paginate --jq '.[] | [.tag_name, .draft] | @tsv' "repos/$GH_REPO/releases")
+          if awk -F '\t' -v t="$TAG" '$1 == t { found = 1 } END { exit !found }' <<< "$rows"; then
+            echo "::error::已存在同名 Release（含草稿）：$TAG" >&2
+            exit 1
+          fi
+
+      - name: 创建草稿 Release
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.check.outputs.release_version }}
+          MODE: ${{ needs.check.outputs.mode }}
+        run: |
+          set -euo pipefail
+          prerelease=false
+          if [[ "$MODE" == dev ]]; then prerelease=true; fi
+          release_id=$(gh api -X POST "repos/$GH_REPO/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            -f name="Github-Mirror $RELEASE_VERSION" \
+            -F draft=true \
+            -F prerelease="$prerelease" \
+            --jq '.id')
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "::notice::已创建草稿 $TAG（id $release_id）"
+
+  build:
+    name: 构建并验收（Linux ${{ matrix.arch }}）
+    needs: [check, draft]
+    if: ${{ always() && needs.check.result == 'success' && needs.check.outputs.build == 'true' && (needs.check.outputs.mode == 'pull_request' || needs.draft.result == 'success') }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    env:
+      ARCH: ${{ matrix.arch }}
+      RELEASE_VERSION: ${{ needs.check.outputs.release_version }}
+    outputs:
+      linux_amd64: ${{ steps.package.outputs.linux_amd64 }}
+      linux_arm64: ${{ steps.package.outputs.linux_arm64 }}
+      verified_amd64: ${{ steps.verified.outputs.verified_amd64 }}
+      verified_arm64: ${{ steps.verified.outputs.verified_arm64 }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 初始化验证记录
+        id: init_verified
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/verified"
+
+      # GOTOOLCHAIN 需要一个可执行的 go；PATH 中没有时取 runner 工具缓存里的最新版本。
+      - name: 准备 Go
+        run: |
+          set -euo pipefail
+          if ! command -v go > /dev/null; then
+            go_bin=$(find /opt/hostedtoolcache/go -mindepth 3 -maxdepth 3 -type d -name bin 2> /dev/null | sort -V | tail -n 1)
+            if [[ -z "$go_bin" ]]; then
+              echo "::error::执行器上没有可用的 Go" >&2
+              exit 1
+            fi
+            echo "$go_bin" >> "$GITHUB_PATH"
+            export PATH="$go_bin:$PATH"
+          fi
+          go version
+
+      - name: 原生构建、验证静态链接并打包
+        id: package
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          if [[ $(go env GOOS) != linux || $(go env GOARCH) != "$ARCH" || $(go env GOHOSTARCH) != "$ARCH" ]]; then
+            echo "::error::构建目标与原生执行器架构不一致：$ARCH" >&2
+            exit 1
+          fi
+          stage="$RUNNER_TEMP/stage"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$stage" "$dist"
+          binary="$stage/github-mirror"
+          go build -trimpath -ldflags "-s -w -X main.version=$RELEASE_VERSION" -o "$binary" .
+          info=$(file -b "$binary")
+          echo "$info"
+          if [[ "$info" != *'statically linked'* ]]; then
+            echo "::error::构建产物未通过静态链接检查" >&2
+            exit 1
+          fi
+          asset="$dist/github-mirror-linux-$ARCH.tar.gz"
+          tar -C "$stage" -czf "$asset" github-mirror
+          sha=$(sha256sum "$asset" | cut -d' ' -f1)
+          size=$(stat -c %s "$asset")
+          echo "linux_${ARCH}=$sha $size" >> "$GITHUB_OUTPUT"
+          echo "Linux $ARCH 原生构建、静态链接检查与打包" >> "$RUNNER_TEMP/verified"
+
+      - name: 验收各发行版
+        run: |
+          set -euo pipefail
+          bash script/test-distros.sh "$RUNNER_TEMP/stage/github-mirror" "$RELEASE_VERSION" "$RUNNER_TEMP/verified"
+
+      - name: 验证 systemd 单元
+        run: |
+          set -euo pipefail
+          unit="$RUNNER_TEMP/github-mirror.service"
+          sed "s|^ExecStart=/usr/local/bin/github-mirror$|ExecStart=$RUNNER_TEMP/stage/github-mirror|" \
+            deploy/github-mirror.service > "$unit"
+          systemd-analyze verify "$unit"
+          echo "systemd 单元语法检查" >> "$RUNNER_TEMP/verified"
+
+      - name: 上传到草稿
+        if: ${{ needs.check.outputs.mode != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" "$RUNNER_TEMP/dist/github-mirror-linux-$ARCH.tar.gz"
+
+      - name: 汇总已执行的验证
+        id: verified
+        if: ${{ !cancelled() && steps.init_verified.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          verified=$(paste -sd';' "$RUNNER_TEMP/verified")
+          echo "verified_${ARCH}=$verified" >> "$GITHUB_OUTPUT"
+          { echo "### Linux $ARCH 已执行的验证"; sed 's/^/- /' "$RUNNER_TEMP/verified"; } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: 发布
+    needs: [check, draft, build]
+    if: ${{ always() && needs.check.result == 'success' && needs.check.outputs.release == 'true' && needs.draft.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.draft.outputs.tag }}
+      MODE: ${{ needs.check.outputs.mode }}
+      LINUX_AMD64: ${{ needs.build.outputs.linux_amd64 }}
+      LINUX_ARM64: ${{ needs.build.outputs.linux_arm64 }}
+      VERIFIED: ${{ needs.check.outputs.verified }};${{ needs.build.outputs.verified_amd64 }};${{ needs.build.outputs.verified_arm64 }}
+    steps:
+      - name: 查找唯一草稿
+        id: find
+        run: |
+          set -euo pipefail
+          rows=$(gh api --paginate --jq '.[] | [.id, .tag_name, .draft] | @tsv' "repos/$GH_REPO/releases")
+          ids=$(awk -F '\t' -v t="$TAG" '$2 == t && $3 == "true" { print $1 }' <<< "$rows")
+          if [[ -z "$ids" ]]; then
+            echo "::error::未找到草稿 $TAG" >&2
+            exit 1
+          fi
+          if [[ "$ids" == *$'\n'* ]]; then
+            echo "::error::草稿 $TAG 不唯一" >&2
+            exit 1
+          fi
+          echo "release_id=$ids" >> "$GITHUB_OUTPUT"
+
+      - name: 生成期望资产清单
+        run: |
+          set -euo pipefail
+          row() {
+            local sha size
+            read -r sha size <<< "$2"
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ || ! "$size" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::资产缺少有效的构建摘要或大小：$1" >&2
+              exit 1
+            fi
+            printf '%s\t%s\t%s\n' "$1" "$sha" "$size"
+          }
+          {
+            row github-mirror-linux-amd64.tar.gz "$LINUX_AMD64"
+            row github-mirror-linux-arm64.tar.gz "$LINUX_ARM64"
+          } > "$RUNNER_TEMP/expected.tsv"
+
+      - name: 校验资产、上传 SHA256SUMS 并复核
+        env:
+          RELEASE_ID: ${{ steps.find.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          check_assets() {
+            local expected="$1" assets name state size digest line sha exp_size expected_count
+            local -A got=()
+            assets=$(gh api --paginate "repos/$GH_REPO/releases/$RELEASE_ID/assets" --jq '.[] | [.name, .state, .size, (.digest // "")] | @tsv')
+            while IFS=$'\t' read -r name state size digest; do
+              [[ -n "$name" ]] || continue
+              if [[ -n "${got[$name]:-}" ]]; then echo "::error::资产重复：$name" >&2; exit 1; fi
+              got[$name]=1
+              line=$(awk -F '\t' -v n="$name" '$1 == n' "$expected")
+              if [[ -z "$line" ]]; then echo "::error::多余的资产：$name" >&2; exit 1; fi
+              IFS=$'\t' read -r _ sha exp_size <<< "$line"
+              if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：$name=$state" >&2; exit 1; fi
+              if [[ "$size" != "$exp_size" ]]; then echo "::error::资产大小与构建结果不一致：$name" >&2; exit 1; fi
+              if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：$name" >&2; exit 1; fi
+            done <<< "$assets"
+            expected_count=$(wc -l < "$expected")
+            if [[ ${#got[@]} -ne $expected_count ]]; then echo "::error::资产数量与清单不一致" >&2; exit 1; fi
+          }
+          check_assets "$RUNNER_TEMP/expected.tsv"
+          sums="$RUNNER_TEMP/SHA256SUMS"
+          LC_ALL=C sort "$RUNNER_TEMP/expected.tsv" | awk -F '\t' '{ print $2 "  " $1 }' > "$sums"
+          gh release upload "$TAG" "$sums"
+          final="$RUNNER_TEMP/expected-final.tsv"
+          sums_sha=$(sha256sum "$sums" | cut -d' ' -f1)
+          sums_size=$(stat -c %s "$sums")
+          {
+            cat "$RUNNER_TEMP/expected.tsv"
+            printf 'SHA256SUMS\t%s\t%s\n' "$sums_sha" "$sums_size"
+          } > "$final"
+          check_assets "$final"
+
+      - name: 公开 Release
+        env:
+          RELEASE_ID: ${{ steps.find.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          prerelease=true
+          latest=false
+          if [[ "$MODE" == stable ]]; then
+            prerelease=false
+            latest=true
+          fi
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "- 渠道：$MODE"
+            echo "- 运行：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$notes"
+          draft_state=$(gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+            -F draft=false \
+            -F prerelease="$prerelease" \
+            -f make_latest="$latest" \
+            -F "body=@$notes" \
+            --jq '.draft')
+          if [[ "$draft_state" != false ]]; then
+            echo "::error::Release $TAG 未能公开" >&2
+            exit 1
+          fi
+          printf '### 已执行的验证\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$VERIFIED" | tr ';' '\n' | sed '/^$/d; s/^/- /' >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::已公开 $TAG"
+
+  prune:
+    name: 清理旧开发版
+    needs: [check, publish]
+    if: ${{ always() && needs.check.result == 'success' && needs.publish.result == 'success' }}
+    # 使用独立并发组，避免两次运行同时删除同一发布。
+    concurrency:
+      group: ci-prune-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 保留最新开发版并删除更早的预发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --jq '.[] | {id, tag_name, prerelease, draft, published_at} | tojson | @base64' "repos/$GH_REPO/releases" > "$RUNNER_TEMP/releases.b64"
+          victims="$RUNNER_TEMP/prune.tsv"
+          RELEASES_FILE="$RUNNER_TEMP/releases.b64" VICTIMS_FILE="$victims" node - <<'JS'
+          const fs = require('node:fs');
+          const releases = fs.readFileSync(process.env.RELEASES_FILE, 'utf8').split('\n').filter(Boolean)
+            .map((line) => JSON.parse(Buffer.from(line, 'base64').toString('utf8')));
+          const dev = /^v\d+\.\d+\.\d+\+[0-9a-f]+$/;
+          const published = releases.filter((r) => !r.draft && r.prerelease && r.published_at && dev.test(r.tag_name))
+            .sort((a, b) => b.published_at.localeCompare(a.published_at) || b.id - a.id);
+          const victims = published.slice(1).map((r) => r.id + '\t' + r.tag_name + '\n').join('');
+          fs.writeFileSync(process.env.VICTIMS_FILE, victims);
+          JS
+          while IFS=$'\t' read -r id tag; do
+            echo "::notice::删除旧开发版预发布 $tag（id $id）"
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+            gh api -X DELETE "repos/$GH_REPO/git/refs/tags/${tag//+/%2B}"
+          done < "$victims"
+
+  cleanup:
+    name: 清理草稿
+    needs: [check, draft, build, publish]
+    if: ${{ always() && needs.check.result == 'success' && needs.draft.result == 'success' && (needs.build.result != 'success' || needs.publish.result != 'success') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 删除本次草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: |
+          set -euo pipefail
+          info=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '[.draft, .tag_name] | @tsv')
+          IFS=$'\t' read -r draft tag <<< "$info"
+          if [[ "$tag" != "$TAG" ]]; then
+            echo "::error::Release $RELEASE_ID 的标签与本次不符，不删除" >&2
+            exit 1
+          fi
+          if [[ "$draft" != true ]]; then
+            echo "::notice::Release $RELEASE_ID 已公开，不删除"
+            exit 0
+          fi
+          gh api -X DELETE "repos/$GH_REPO/releases/$RELEASE_ID"
+          echo "::notice::已删除草稿 $TAG（id $RELEASE_ID）"
